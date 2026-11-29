@@ -1,9 +1,10 @@
 # ============================================================
-#  👽 Leon v2 OSINT Bot — FINAL
+#  👽 Leon v2 OSINT Bot — FINAL (Fixed All 15 APIs + Fast)
 #  Bot: @leonnewosintbot | Admin: 6433965299 | Owner: @OP77L
 # ============================================================
 
 import re
+import json
 import html
 import time
 import sqlite3
@@ -52,7 +53,7 @@ _adapter = HTTPAdapter(pool_connections=30, pool_maxsize=30, max_retries=1)
 HTTP_SESSION.mount("https://", _adapter)
 HTTP_SESSION.mount("http://", _adapter)
 HTTP_SESSION.headers.update({
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    "User-Agent": "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
     "Accept": "application/json, text/plain, */*",
     "Accept-Language": "en-US,en;q=0.9",
 })
@@ -111,13 +112,14 @@ def clean_value(v):
     if isinstance(v, dict):
         parts = []
         for kk, vv in v.items():
+            if is_blocked_key(kk):
+                continue
             cv = clean_value(vv)
             if cv: parts.append(f"{kk}: {cv}")
         return ", ".join(parts) if parts else None
     s = str(v).strip()
     if not s or s.lower() in ("null", "none"): return None
     s = s.rstrip(",.;: ")
-    s = re.sub(r"\s+", " ", s)
     return s
 
 
@@ -126,7 +128,7 @@ def H(value):
     s = str(value).strip()
     if not s or s.lower() in ("null", "none"): return "—"
     s = html.escape(s, quote=False)
-    return s.replace("<", "‹").replace(">", "›")[:400]
+    return s.replace("<", "‹").replace(">", "›")[:500]
 
 
 def H_code(value):
@@ -532,8 +534,148 @@ def no_credits_msg():
             f"  👑 Admin se contact karo{owner_footer()}")
 
 
+# ================== ANTI-LEAK FILTER (SAFE — PRESERVES REAL DATA) ==================
+# Sirf exact branding keys block honge — owner_name / telegram_id kabhi block nahi honge
+EXACT_BLOCKED_KEYS = {
+    "success", "ok", "status_code", "code", "tool", "key", "query",
+    "owner", "api_owner", "developer", "dev", "credit", "credits",
+    "powered_by", "poweredby", "made_by", "madeby", "author", "creator",
+    "channel", "telegram", "tg_channel", "join", "join_channel", "support",
+    "website", "site", "url", "link", "note", "disclaimer", "watermark",
+    "api", "bot", "bot_username", "admin", "copyright", "source_channel",
+    "by", "created_by", "api_by", "developer_name", "owner_username"
+}
+
+def is_blocked_key(k):
+    kl = str(k).lower().strip().replace(" ", "_").replace("-", "_")
+    if kl in EXACT_BLOCKED_KEYS:
+        return True
+    if any(w in kl for w in ("credit", "powered", "made_by", "madeby", "watermark", "developer", "tg_channel", "join_channel", "api_owner")):
+        return True
+    return False
+
+def sanitize_api_text(val_str):
+    """Line-by-line sanitizer: removes upstream branding/links without deleting real data."""
+    if val_str is None:
+        return ""
+    raw = str(val_str)
+    clean_lines = []
+    for line in raw.splitlines():
+        l = line.strip()
+        if not l:
+            continue
+        # Poori line tabhi skip karo jab line khud branding/promo line ho
+        if re.match(r"^(?:powered\s*by|made\s*by|api\s*by|api\s*owner|credit|credits|developer|dev|join\s*(?:us|channel)?|telegram\s*channel|channel|bot\s*by|created\s*by)\s*[:\-]", l, re.IGNORECASE):
+            continue
+        # External Telegram links hatao
+        l = re.sub(r"https?://(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)/[A-Za-z0-9_/+?=-]+", "", l, flags=re.IGNORECASE)
+        l = re.sub(r"\b(?:t\.me|telegram\.me|telegram\.dog)/[A-Za-z0-9_/+?=-]+", "", l, flags=re.IGNORECASE)
+        # External @username hatao (UPI IDs like name@okaxis aur @OP77L safe rahenge)
+        l = re.sub(r"(?<!\w)@(?!OP77L\b)[A-Za-z0-9_]{3,32}", "", l, flags=re.IGNORECASE)
+        l = re.sub(r"\s{2,}", " ", l).strip(" |-")
+        if l:
+            clean_lines.append(l)
+    return "\n".join(clean_lines)
+
+
+# ================== TG PARSER HELPER (DEEP RECURSIVE) ==================
+COUNTRY_PREFIX_MAP = [
+    ("+91", "INDIA"), ("+1", "USA / CANADA"), ("+44", "UNITED KINGDOM"),
+    ("+92", "PAKISTAN"), ("+880", "BANGLADESH"), ("+977", "NEPAL"),
+    ("+94", "SRI LANKA"), ("+7", "RUSSIA"), ("+62", "INDONESIA"),
+    ("+60", "MALAYSIA"), ("+63", "PHILIPPINES"), ("+971", "UAE"),
+    ("+966", "SAUDI ARABIA"), ("+98", "IRAN"), ("+90", "TURKEY"),
+    ("+55", "BRAZIL"), ("+234", "NIGERIA"), ("+84", "VIETNAM"),
+    ("+66", "THAILAND"), ("+86", "CHINA"),
+]
+
+def detect_country_from_phone(phone_str):
+    if not phone_str:
+        return None
+    s = re.sub(r"\s+", "", str(phone_str))
+    if not s.startswith("+") and len(s) == 10 and s[0] in "6789":
+        return "INDIA"
+    if not s.startswith("+") and len(s) == 12 and s.startswith("91"):
+        return "INDIA"
+    for prefix, cname in sorted(COUNTRY_PREFIX_MAP, key=lambda x: len(x[0]), reverse=True):
+        if s.startswith(prefix):
+            return cname
+    return None
+
+def _walk_extract_tg(obj, found):
+    """Recursively extracts tg_id, phone, country from any nested dict/list/string."""
+    if obj is None:
+        return
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            kl = str(k).lower().strip().replace(" ", "_").replace("-", "_")
+            if isinstance(v, (str, int, float)) and str(v).strip():
+                val = str(v).strip()
+                if not found["tg_id"] and kl in ("telegram_id", "tg_id", "user_id", "userid", "tgid", "id"):
+                    if re.fullmatch(r"\d{5,15}", val):
+                        found["tg_id"] = val
+                elif not found["phone"] and kl in ("phone_number", "phonenumber", "phone", "number", "mobile", "mobile_number", "registered_number", "contact"):
+                    if len(val) < 30 and re.search(r"\d{7,15}", val):
+                        found["phone"] = val
+                elif not found["country"] and kl in ("country", "country_name", "country_code", "region"):
+                    if len(val) < 35 and val.lower() not in ("none", "null"):
+                        found["country"] = val
+            if isinstance(v, (dict, list, str)):
+                _walk_extract_tg(v, found)
+    elif isinstance(obj, list):
+        for item in obj:
+            _walk_extract_tg(item, found)
+    elif isinstance(obj, str):
+        # Try parsing stringified JSON first
+        st = obj.strip()
+        if (st.startswith("{") and st.endswith("}")) or (st.startswith("[") and st.endswith("]")):
+            try:
+                _walk_extract_tg(json.loads(st), found)
+                return
+            except Exception:
+                pass
+        found["texts"].append(st)
+
+def extract_tg_fields(data):
+    found = {"tg_id": None, "phone": None, "country": None, "texts": []}
+    _walk_extract_tg(data, found)
+
+    raw_text = "\n".join(found["texts"])
+
+    if not found["tg_id"] and raw_text:
+        m_id = re.search(r"(?:TELEGRAM\s*ID|USER\s*ID|TG\s*ID|ID)\s*['\"]?\s*[:=\-]\s*['\"]?(\d{5,15})", raw_text, re.IGNORECASE)
+        if m_id:
+            found["tg_id"] = m_id.group(1).strip()
+
+    if not found["phone"] and raw_text:
+        m_ph = re.search(r"(?:PHONE\s*NUMBER|MOBILE\s*NUMBER|PHONE|NUMBER|MOBILE)\s*['\"]?\s*[:=\-]\s*['\"]?(\+?[\d\s\-]{8,20})", raw_text, re.IGNORECASE)
+        if m_ph:
+            raw_ph = m_ph.group(1).strip()
+            raw_ph = re.split(r"\n|COUNTRY|ACCOUNT|STATUS", raw_ph, flags=re.IGNORECASE)[0].strip(" '\"-,")
+            if re.search(r"\d{7,15}", raw_ph):
+                found["phone"] = re.sub(r"\s+", " ", raw_ph)
+        if not found["phone"]:
+            m_any_ph = re.search(r"(\+\d{1,4}[\s\-]?\d{6,12})", raw_text)
+            if m_any_ph:
+                found["phone"] = re.sub(r"\s+", " ", m_any_ph.group(1).strip())
+
+    if not found["country"] and raw_text:
+        m_ct = re.search(r"COUNTRY\s*['\"]?\s*[:=\-]\s*['\"]?([A-Za-z\s]+)", raw_text, re.IGNORECASE)
+        if m_ct:
+            c_val = m_ct.group(1).strip()
+            c_val = re.split(r"\s+(?:ACCOUNT|STATUS|VERIFICATION|VERIFIED|DATA|SOURCE|GENERATED)\b", c_val, flags=re.IGNORECASE)[0].strip()
+            if c_val:
+                found["country"] = c_val.upper()
+
+    if not found["country"] and found["phone"]:
+        found["country"] = detect_country_from_phone(found["phone"])
+
+    return found["tg_id"], found["phone"], found["country"]
+
+
 # ================== API ENGINE ==================
 ALTAF_TOOL_MAP = {
+    "num": "num",
     "pak": "pak-info",
     "veh": "veh-2-info",
     "vehnum": "veh2num",
@@ -552,31 +694,67 @@ ALTAF_TOOL_MAP = {
 def parse_response_safe(r):
     if r is None:
         return None
+    txt = (r.text or "").strip()
+    if not txt or txt.startswith("<!DOCTYPE") or txt.startswith("<html"):
+        return None
     try:
         data = r.json()
+        # Handle double-encoded JSON string
+        if isinstance(data, str):
+            ds = data.strip()
+            if (ds.startswith("{") and ds.endswith("}")) or (ds.startswith("[") and ds.endswith("]")):
+                try:
+                    data = json.loads(ds)
+                except Exception:
+                    return {"result": ds}
+            else:
+                return {"result": ds} if ds else None
         if data:
             return data
     except Exception:
         pass
-    txt = (r.text or "").strip()
-    if txt and not txt.startswith("<!DOCTYPE") and not txt.startswith("<html"):
-        return {"result": txt}
-    return None
+    return {"result": txt}
+
+
+def is_error_payload(data):
+    """Checks if parsed dict is strictly an empty/error response."""
+    if not data:
+        return True
+    if isinstance(data, dict):
+        if data.get("success") is False or data.get("ok") is False or data.get("status") is False:
+            # Check if there's still nested data inside
+            for k in ("data", "result", "results", "info", "records"):
+                if data.get(k):
+                    return False
+            return True
+        if "error" in data and not any(data.get(k) for k in ("data", "result", "results", "info", "records", "name", "phone")):
+            return True
+    return False
 
 
 def api_call(kind, query):
     raw_q = str(query).strip()
 
-    # 1. Number to Information -> Primary Worker API (same as original railway file)
+    # 1. Number to Information -> Primary Worker API (same as original), fallback to Altaf num
     if kind == "num":
         try:
             r = HTTP_SESSION.get(f"{API_BASE}/num", params={"q": raw_q}, timeout=20)
             if r.status_code == 200:
                 parsed = parse_response_safe(r)
-                if parsed:
+                if parsed and not is_error_payload(parsed):
                     return parsed
         except Exception as e:
-            logger.error(f"Primary Num API error: {e}")
+            logger.warning(f"Primary Num API error: {e}")
+
+        # Fallback to Altaf num API
+        try:
+            url = f"{ALTAF_API_BASE}?tool=num&key=Demo&q={quote(raw_q)}"
+            r2 = HTTP_SESSION.get(url, timeout=20)
+            parsed2 = parse_response_safe(r2)
+            if parsed2 and not is_error_payload(parsed2):
+                return parsed2
+        except Exception as e2:
+            logger.error(f"Fallback Num API error: {e2}")
         return None
 
     # 2. Multi Search -> Worker API
@@ -589,30 +767,39 @@ def api_call(kind, query):
             logger.error(f"Search API error: {e}")
         return None
 
-    # 3. Dedicated TG to Number -> Altaf API + Worker fallback
+    # 3. Dedicated TG to Number -> Try both @username and username properly, then Worker fallback
     if kind == "tg":
         clean_q = raw_q.lstrip("@")
-        candidates = [clean_q, f"@{clean_q}"] if not raw_q.startswith("@") else [clean_q, raw_q]
+        # If user sent @username, try exact @username first, then without @ (and vice versa)
+        candidates = [raw_q, clean_q] if raw_q.startswith("@") else [clean_q, f"@{clean_q}"]
+        last_parsed = None
         for q_val in candidates:
             try:
                 url = f"{ALTAF_API_BASE}?tool=tgnum&key=Demo&q={quote(q_val)}"
-                r = HTTP_SESSION.get(url, timeout=15)
-                if r.status_code in (200, 201, 400, 404, 422):
-                    parsed = parse_response_safe(r)
-                    if parsed:
+                r = HTTP_SESSION.get(url, timeout=18)
+                logger.info(f"[TG API] q={q_val} status={r.status_code}")
+                parsed = parse_response_safe(r)
+                if parsed:
+                    last_parsed = parsed
+                    tg_id, phone, _ = extract_tg_fields(parsed)
+                    if tg_id or phone:
                         return parsed
             except Exception as e:
                 logger.warning(f"TG API attempt ({q_val}) error: {e}")
 
+        # Fallback to Worker /tg
         try:
             r2 = HTTP_SESSION.get(f"{API_BASE}/tg", params={"q": clean_q}, timeout=15)
             if r2.status_code == 200:
                 parsed2 = parse_response_safe(r2)
                 if parsed2:
-                    return parsed2
+                    tg_id, phone, _ = extract_tg_fields(parsed2)
+                    if tg_id or phone:
+                        return parsed2
         except Exception as e:
             logger.error(f"Fallback TG API error: {e}")
-        return None
+
+        return last_parsed
 
     # 4. Pak Vehicle API
     if kind == "pakveh":
@@ -623,10 +810,10 @@ def api_call(kind, query):
                 params={"key": PAK_VEH_API_KEY, "number": clean_plate, "country": "PK"},
                 timeout=20,
             )
-            if r.status_code in (200, 201):
-                parsed = parse_response_safe(r)
-                if parsed:
-                    return parsed
+            logger.info(f"[PAKVEH API] q={clean_plate} status={r.status_code}")
+            parsed = parse_response_safe(r)
+            if parsed and not is_error_payload(parsed):
+                return parsed
         except Exception as e:
             logger.error(f"Pak Vehicle API error: {e}")
         return None
@@ -637,111 +824,29 @@ def api_call(kind, query):
         q_clean = raw_q.upper() if kind in ("veh", "vehnum", "ifsc", "pan", "voter") else raw_q
         try:
             url = f"{ALTAF_API_BASE}?tool={tool_name}&key=Demo&q={quote(q_clean)}"
-            r = HTTP_SESSION.get(url, timeout=20)
-            if r.status_code in (200, 201):
-                parsed = parse_response_safe(r)
-                if parsed:
-                    return parsed
+            r = HTTP_SESSION.get(url, timeout=22)
+            logger.info(f"[ALTAF API] tool={tool_name} status={r.status_code}")
+            parsed = parse_response_safe(r)
+            if parsed and not is_error_payload(parsed):
+                return parsed
         except Exception as e:
             logger.warning(f"Altaf API ({tool_name}) error: {e}")
 
+        # Fallback for aadhar to Worker API
+        if kind == "aadhar":
+            try:
+                r2 = HTTP_SESSION.get(f"{API_BASE}/aadhar", params={"q": q_clean}, timeout=18)
+                if r2.status_code == 200:
+                    parsed2 = parse_response_safe(r2)
+                    if parsed2 and not is_error_payload(parsed2):
+                        return parsed2
+            except Exception as e2:
+                logger.error(f"Fallback Aadhar API error: {e2}")
+
     return None
 
 
-# ================== TG PARSER HELPER ==================
-COUNTRY_PREFIX_MAP = [
-    ("+91", "INDIA"), ("+1", "USA / CANADA"), ("+44", "UNITED KINGDOM"),
-    ("+92", "PAKISTAN"), ("+880", "BANGLADESH"), ("+977", "NEPAL"),
-    ("+94", "SRI LANKA"), ("+7", "RUSSIA"), ("+62", "INDONESIA"),
-    ("+60", "MALAYSIA"), ("+63", "PHILIPPINES"), ("+971", "UAE"),
-    ("+966", "SAUDI ARABIA"), ("+98", "IRAN"), ("+90", "TURKEY"),
-    ("+55", "BRAZIL"), ("+234", "NIGERIA"), ("+84", "VIETNAM"),
-    ("+66", "THAILAND"), ("+86", "CHINA"),
-]
-
-def detect_country_from_phone(phone_str):
-    if not phone_str:
-        return None
-    s = re.sub(r"\s+", "", str(phone_str))
-    if not s.startswith("+") and len(s) == 10 and s[0] in "6789":
-        return "INDIA"
-    for prefix, cname in sorted(COUNTRY_PREFIX_MAP, key=lambda x: len(x[0]), reverse=True):
-        if s.startswith(prefix):
-            return cname
-    return None
-
-def extract_tg_fields(data):
-    """Extracts only (tg_id, phone, country) from any dict or raw report string."""
-    tg_id = None
-    phone = None
-    country = None
-
-    target = data
-    if isinstance(data, dict):
-        for key in ("result", "data", "results", "info", "response"):
-            if key in data and data[key] not in (None, "", [], {}):
-                target = data[key]
-                break
-
-    if isinstance(target, dict):
-        for k in ("telegram_id", "tg_id", "user_id", "id"):
-            if target.get(k):
-                val = str(target[k]).strip()
-                if re.fullmatch(r"\d{5,15}", val):
-                    tg_id = val
-                    break
-        for k in ("phone_number", "phonenumber", "phone", "number", "mobile", "registered_number"):
-            if target.get(k):
-                val = str(target[k]).strip()
-                if len(val) < 25 and re.search(r"\d{7,15}", val):
-                    phone = val
-                    break
-        for k in ("country", "country_name", "region"):
-            if target.get(k):
-                val = str(target[k]).strip()
-                if len(val) < 30:
-                    country = val
-                    break
-
-    raw_text = ""
-    if isinstance(target, str):
-        raw_text = target
-    elif isinstance(data, dict):
-        raw_text = " \n ".join(str(v) for v in data.values() if v is not None)
-    else:
-        raw_text = str(target)
-
-    if not tg_id:
-        m_id = re.search(r"(?:TELEGRAM\s*ID|USER\s*ID|TG\s*ID|ID)\s*[:\-]\s*(\d{5,15})", raw_text, re.IGNORECASE)
-        if m_id:
-            tg_id = m_id.group(1).strip()
-
-    if not phone:
-        m_ph = re.search(r"(?:PHONE\s*NUMBER|MOBILE\s*NUMBER|PHONE|NUMBER|MOBILE)\s*[:\-]\s*(\+?[\d\s\-]{8,20})", raw_text, re.IGNORECASE)
-        if m_ph:
-            raw_ph = m_ph.group(1).strip()
-            raw_ph = re.split(r"\n|COUNTRY|ACCOUNT|STATUS", raw_ph, flags=re.IGNORECASE)[0].strip()
-            phone = re.sub(r"\s+", " ", raw_ph)
-        else:
-            m_any_ph = re.search(r"(\+\d{1,4}[\s\-]?\d{6,12})", raw_text)
-            if m_any_ph:
-                phone = re.sub(r"\s+", " ", m_any_ph.group(1).strip())
-
-    if not country:
-        m_ct = re.search(r"COUNTRY\s*[:\-]\s*([A-Za-z\s]+)", raw_text, re.IGNORECASE)
-        if m_ct:
-            c_val = m_ct.group(1).strip()
-            c_val = re.split(r"\s+(?:ACCOUNT|STATUS|VERIFICATION|VERIFIED|DATA|SOURCE|GENERATED)\b", c_val, flags=re.IGNORECASE)[0].strip()
-            if c_val:
-                country = c_val.upper()
-
-    if not country and phone:
-        country = detect_country_from_phone(phone)
-
-    return tg_id, phone, country
-
-
-# ================== RESULT FORMATTER + ANTI-LEAK FILTER ==================
+# ================== RESULT FORMATTER ==================
 RESULT_HEADERS = {
     "num": f"📱  <b>{b('Num2Info Result')}</b>  📱",
     "pak": f"🇵🇰  <b>{b('Pak Num2Info Result')}</b>  🇵🇰",
@@ -761,39 +866,46 @@ RESULT_HEADERS = {
     "search": f"🔍  <b>{b('Search Result')}</b>  🔍",
 }
 
-BLOCKED_KEYS = {
-    "success", "ok", "status_code", "code",
-    "owner", "api_owner", "developer", "dev", "credit", "credits",
-    "powered_by", "poweredby", "made_by", "madeby", "author", "creator",
-    "channel", "telegram", "tg", "tg_channel", "join", "support",
-    "website", "site", "url", "link", "note", "disclaimer", "watermark",
-    "api", "bot", "admin", "copyright", "source_channel"
-}
-
-BLOCKED_KEY_SUBSTRINGS = (
-    "owner", "credit", "channel", "developer", "powered",
-    "made_by", "madeby", "watermark", "creator", "telegram", "author"
-)
-
-def sanitize_api_text(val_str):
-    s = str(val_str)
-    s = re.sub(r"https?://(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)/[A-Za-z0-9_/+?=-]+", "", s, flags=re.IGNORECASE)
-    s = re.sub(r"\b(?:t\.me|telegram\.me|telegram\.dog)/[A-Za-z0-9_/+?=-]+", "", s, flags=re.IGNORECASE)
-    s = re.sub(r"https?://\S+", "", s, flags=re.IGNORECASE)
-    s = re.sub(r"(?<!\w)@(?!OP77L\b)[A-Za-z0-9_]{3,32}", "", s, flags=re.IGNORECASE)
-    s = re.sub(r"(?:powered\s*by|made\s*by|api\s*by|owner|credit|join)\s*[:\-]\s*.*", "", s, flags=re.IGNORECASE)
-    return re.sub(r"\s+", " ", s).strip(" |-:,.")
+def unwrap_payload(data):
+    """Unwraps up to 3 layers of standard API wrappers (data/result/response)."""
+    cur = data
+    for _ in range(3):
+        if isinstance(cur, str):
+            s = cur.strip()
+            if (s.startswith("{") and s.endswith("}")) or (s.startswith("[") and s.endswith("]")):
+                try:
+                    cur = json.loads(s)
+                    continue
+                except Exception:
+                    break
+            break
+        if isinstance(cur, dict):
+            unwrapped = False
+            for key in ("result", "data", "results", "info", "response", "payload", "records", "vehicle", "family", "members"):
+                if key in cur and cur[key] not in (None, "", [], {}):
+                    # Only unwrap if wrapper doesn't already have lots of top-level data keys
+                    other_real_keys = [k for k in cur.keys() if k != key and not is_blocked_key(k) and k not in ("status", "message", "count", "total")]
+                    if len(other_real_keys) <= 1 or isinstance(cur[key], (dict, list)):
+                        cur = cur[key]
+                        unwrapped = True
+                        break
+            if not unwrapped:
+                break
+        else:
+            break
+    return cur
 
 
 def format_result(data, kind, query, uid):
     u = get_user(uid) or {}
     credits = u.get("credits", 0)
-    if not data: return error_msg("API se data nahi mila")
+    if not data:
+        return None
 
     if kind == "tg":
         tg_id, phone, country = extract_tg_fields(data)
         if not tg_id and not phone:
-            return error_msg("Is username ka record nahi mila.")
+            return None
 
         tg_id_disp = b(tg_id) if tg_id else b("N/A")
         phone_disp = b(phone) if phone else b("N/A")
@@ -810,28 +922,23 @@ def format_result(data, kind, query, uid):
         )
 
     header = RESULT_HEADERS.get(kind, f"📊  <b>{b('Result')}</b>")
-
-    result = data
-    if isinstance(data, dict):
-        for key in ("result", "data", "results", "info", "response", "vehicle", "family", "members"):
-            if key in data and data[key] not in (None, "", [], {}):
-                result = data[key]
-                break
+    result = unwrap_payload(data)
 
     PRIORITY = [
-        "name", "full_name", "owner_name", "holder_name", "consumer_name",
-        "father_name", "fathersname", "mother_name", "relation",
-        "address", "phone_number", "phonenumber", "phone", "number",
+        "name", "full_name", "owner_name", "registered_owner", "holder_name", "consumer_name",
+        "father_name", "fathersname", "owner_father_name", "mother_name", "relation",
+        "address", "present_address", "permanent_address",
+        "phone_number", "phonenumber", "phone", "number", "owner_mobile",
         "registered_number", "mobile", "aadhar_number", "aadharnumber", "aadhar",
         "pan", "pan_number", "upi", "upi_id", "vpa",
         "vehicle_number", "reg_no", "registration_no", "chassis_no", "engine_no",
-        "maker", "model", "fuel_type", "rc_status", "rto", "insurance_upto",
+        "maker", "model", "maker_model", "fuel_type", "rc_status", "rto", "insurance_upto",
         "bank", "branch", "ifsc", "micr", "city", "district", "state", "pincode",
         "epic_no", "voter_id", "ration_card", "card_type", "distributor",
         "other_number", "othernumber", "email", "dob", "age", "gender",
         "circle", "operator", "village", "source", "connected_numbers",
-        "username", "first_name", "last_name", "user_id", "tg_id", "id",
-        "country", "status", "message", "photo"
+        "username", "first_name", "last_name", "user_id", "tg_id", "telegram_id", "id",
+        "country", "status", "message"
     ]
 
     LABELS = {
@@ -840,91 +947,105 @@ def format_result(data, kind, query, uid):
         "registerednumber": "Registered Number",
         "aadharnumber": "Aadhar Number", "othernumber": "Other Number",
         "connectednumbers": "Connected Numbers", "fullname": "Full Name",
-        "ownername": "Owner Name", "holdername": "Holder Name",
-        "consumername": "Consumer Name", "firstname": "First Name",
-        "lastname": "Last Name", "userid": "User ID", "tgid": "Telegram ID",
+        "ownername": "Owner Name", "registeredowner": "Owner Name",
+        "holdername": "Holder Name", "consumername": "Consumer Name",
+        "firstname": "First Name", "lastname": "Last Name",
+        "userid": "User ID", "tgid": "Telegram ID", "telegramid": "Telegram ID",
         "upiid": "UPI ID", "pannumber": "PAN Number", "regno": "Registration No",
         "registrationno": "Registration No", "chassisno": "Chassis No",
         "engineno": "Engine No", "epicno": "EPIC / Voter ID",
     }
 
     def pretty_label(k):
-        key = k.lower().replace("_", "")
+        key = str(k).lower().replace("_", "").replace("-", "")
         if key in LABELS: return LABELS[key]
-        return str(k).replace("_", " ").title()
+        return str(k).replace("_", " ").replace("-", " ").title()
 
     lines = []
 
     def add_line(label, value):
-        lbl_clean = str(label).lower().strip().replace(" ", "_")
-        if lbl_clean in BLOCKED_KEYS:
-            return
-        if any(sub in lbl_clean for sub in BLOCKED_KEY_SUBSTRINGS):
+        if is_blocked_key(label):
             return
         if value is None or value == "" or str(value).lower() in ("none", "null"):
             return
         clean_val = sanitize_api_text(value)
         if not clean_val:
             return
-        lines.append(f"  ├─ <b>{H(pretty_label(label))}</b> : {H(clean_val)}")
+        # If multiline raw text inside a single field, format cleanly
+        if "\n" in clean_val:
+            for subline in clean_val.splitlines():
+                sl = subline.strip()
+                if sl:
+                    lines.append(f"  ├─ {H(sl)}")
+        else:
+            lines.append(f"  ├─ <b>{H(pretty_label(label))}</b> : {H(clean_val)}")
 
-    if isinstance(result, dict):
+    def render_dict(d):
         used = set()
         for key in PRIORITY:
-            for rk in list(result.keys()):
+            for rk in list(d.keys()):
                 if rk in used: continue
-                if rk.lower().replace("_", "") == key.lower().replace("_", ""):
-                    v = result[rk]
+                if str(rk).lower().replace("_", "") == key.lower().replace("_", ""):
+                    v = d[rk]
                     if isinstance(v, list) and v and isinstance(v[0], dict):
                         used.add(rk)
                         for idx, item in enumerate(v[:10], 1):
-                            lines.append(f"\n  ✦ <b>{b('Member / Record #' + str(idx))}</b>")
-                            for ik, iv in item.items():
-                                cv = clean_value(iv)
-                                if cv: add_line(ik, cv)
+                            lines.append(f"\n  ✦ <b>{b('Record #' + str(idx))}</b>")
+                            render_dict(item)
+                    elif isinstance(v, dict) and v:
+                        used.add(rk)
+                        render_dict(v)
                     else:
                         cv = clean_value(v)
                         if cv:
                             add_line(rk, cv)
                             used.add(rk)
-        for rk, v in result.items():
-            if rk in used: continue
+        for rk, v in d.items():
+            if rk in used or is_blocked_key(rk): continue
             if isinstance(v, (str, int, float, bool)) and str(v).lower() not in ("none", "", "null"):
                 cv = clean_value(v)
-                if cv: add_line(rk, cv)
-        for rk, v in result.items():
-            if rk in used: continue
+                if cv:
+                    add_line(rk, cv)
+                    used.add(rk)
+        for rk, v in d.items():
+            if rk in used or is_blocked_key(rk): continue
             if isinstance(v, list) and v and isinstance(v[0], dict):
                 for idx, item in enumerate(v[:10], 1):
                     lines.append(f"\n  ✦ <b>{b('Record #' + str(idx))}</b>")
-                    for ik, iv in item.items():
-                        cv = clean_value(iv)
-                        if cv: add_line(ik, cv)
-            elif isinstance(v, (dict, list)) and v:
+                    render_dict(item)
+            elif isinstance(v, dict) and v:
+                render_dict(v)
+            elif isinstance(v, list) and v:
                 cv = clean_value(v)
                 if cv: add_line(rk, cv)
+
+    if isinstance(result, dict):
+        render_dict(result)
     elif isinstance(result, list):
         for idx, item in enumerate(result[:10], 1):
             if idx > 1: lines.append("")
             lines.append(f"  ✦ <b>{b('Result #' + str(idx))}</b>")
             if isinstance(item, dict):
-                for k, v in item.items():
-                    cv = clean_value(v)
-                    if cv: add_line(k, cv)
+                render_dict(item)
             else:
                 cv = clean_value(item)
                 if cv:
                     sanitized = sanitize_api_text(cv)
                     if sanitized:
-                        lines.append(f"  ├─ {H(sanitized)}")
+                        for sl in sanitized.splitlines():
+                            lines.append(f"  ├─ {H(sl)}")
     else:
         cv = clean_value(result)
         if cv:
             sanitized = sanitize_api_text(cv)
             if sanitized:
-                lines.append(f"  ├─ {H(sanitized)}")
+                for sl in sanitized.splitlines():
+                    lines.append(f"  ├─ {H(sl)}")
 
-    body = "\n".join(lines) if lines else "  No data available"
+    if not lines:
+        return None
+
+    body = "\n".join(lines)
     if len(body) > 3300:
         body = body[:3300] + "\n  ... (truncated)"
 
@@ -1120,31 +1241,25 @@ async def do_lookup(update, context, kind):
     except Exception as e:
         logger.error(f"API task error ({kind}): {e}")
 
-    if not data:
+    if not data or is_error_payload(data):
         add_credits(user.id, CREDIT_PER_LOOKUP)
+        err_note = "API se record nahi mila. Credit refunded."
+        if isinstance(data, dict) and data.get("error"):
+            clean_err = sanitize_api_text(data.get("error"))
+            if clean_err:
+                err_note = f"{clean_err} (Credit refunded)"
         await edit_message_html(context.bot, msg.chat_id, status.message_id,
-                                 error_msg("API se response nahi mila. Credit refunded."),
-                                 reply_markup=result_kb())
-        return
-
-    if isinstance(data, dict) and len(data) <= 2 and data.get("error"):
-        add_credits(user.id, CREDIT_PER_LOOKUP)
-        err_clean = sanitize_api_text(data.get("error")) or "Record nahi mila"
-        await edit_message_html(context.bot, msg.chat_id, status.message_id,
-                                 error_msg(f"{err_clean} (Credit refunded)"),
-                                 reply_markup=result_kb())
+                                 error_msg(err_note), reply_markup=result_kb())
         return
 
     try:
-        if kind == "tg":
-            tg_id, phone, _ = extract_tg_fields(data)
-            if not tg_id and not phone:
-                add_credits(user.id, CREDIT_PER_LOOKUP)
-                await edit_message_html(context.bot, msg.chat_id, status.message_id,
-                                         error_msg("Is username ka koi record nahi mila. Credit refunded."),
-                                         reply_markup=result_kb())
-                return
         result_text = format_result(data, kind, query, user.id)
+        if not result_text:
+            add_credits(user.id, CREDIT_PER_LOOKUP)
+            err_msg_txt = "Is username ka koi record nahi mila. Credit refunded." if kind == "tg" else "Koi record nahi mila. Credit refunded."
+            await edit_message_html(context.bot, msg.chat_id, status.message_id,
+                                     error_msg(err_msg_txt), reply_markup=result_kb())
+            return
     except Exception as e:
         logger.error(f"Format error ({kind}): {e}")
         add_credits(user.id, CREDIT_PER_LOOKUP)
